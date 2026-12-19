@@ -119,10 +119,20 @@ def main():
         print(f'{name:<46} N={N:>6} K={K:>5} G={G:>3}  err_rel={100*err:6.3f} %')
         revisados += 1
 
-    # de paso: tamano de embed.bf16 vs lo declarado
+    # de paso: tamano de la tabla de lookup vs lo declarado
     e = st.header['model.embed_tokens.weight']
-    print(f'\nembed.bf16: {os.path.getsize(os.path.join(a.artifact, "embed.bf16"))} bytes, '
-          f'esperado {e["shape"][0]*e["shape"][1]*2}  shape={e["shape"]}')
+    N_e, K_e = e['shape'][0], e['shape'][1]
+    p_i8 = os.path.join(a.artifact, 'embed.i8')
+    p_s8 = os.path.join(a.artifact, 'embed.s8')
+    p_bf = os.path.join(a.artifact, 'embed.bf16')
+    if os.path.exists(p_i8) and os.path.exists(p_s8):
+        print(f'\nembed.i8: {os.path.getsize(p_i8)} bytes, esperado {N_e*K_e}  '
+              f'| embed.s8: {os.path.getsize(p_s8)} bytes, esperado {N_e*4}  shape={e["shape"]}')
+    elif os.path.exists(p_bf):
+        print(f'\nembed.bf16: {os.path.getsize(p_bf)} bytes, '
+              f'esperado {N_e*K_e*2}  shape={e["shape"]}')
+    else:
+        print(f'\nembed: FALTA embed.i8/embed.s8 o embed.bf16  shape={e["shape"]}')
 
 
 if __name__ == '__main__':

@@ -63,13 +63,14 @@ static bool g_time = false;
 enum class MemPolicy { Auto, Paged, Resident };
 static MemPolicy g_mem_policy = MemPolicy::Auto;
 static std::size_t g_mem_reserve_mb = 512;
-static unsigned g_prefill_batch = 8;
+static unsigned g_prefill_batch = 16;
 static bool g_evict_layers = true;   // lo decide la política en runtime
 static bool g_kv_fp16 = true;        // KV en fp16: mitad de tráfico en atención
 
 namespace {
 
-constexpr unsigned kMaxM = 8;          // secuencias por pasada
+constexpr unsigned kMaxM = 8;          // secuencias por pasada (kernels/spec)
+constexpr unsigned kMaxPrefill = 16;   // tokens de prompt por pasada (tiling N)
 
 struct Cfg {
     std::size_t H{0}, NLY{0}, NH{0}, NKV{0}, DH{0}, INTER{0}, V{0};
@@ -458,6 +459,9 @@ struct Ctx {
     MMapFile w_file;
     MMapFile s_file;
     MMapFile e_file;
+    MMapFile e8_file;
+    MMapFile s8_file;
+    bool embed_i8{false};
     std::vector<std::uint8_t> auxbin;
     std::vector<LayerSpan> layer_spans;
     std::map<std::string, Lin> lin;
@@ -724,6 +728,63 @@ void gemv_group_M(Pool& pool, const std::vector<Job>& jobs, unsigned M,
     std::size_t total = 0;
     for (const auto& j : jobs) total += j.L->N;
 
+    auto run_rows = [&](const Job& j, std::size_t r0, std::size_t r1,
+                        unsigned m0, unsigned mc) {
+        const Lin& L = *j.L;
+        caudal::Shape s; s.N = r1 - r0; s.K = K; s.group = grp; s.stride = L.stride;
+        const std::uint8_t* pk = L.packed + r0 * (L.stride ? L.stride : L.row_bytes);
+        const _Float16* sc = L.stride ? nullptr : (L.scale + r0 * L.G);
+        const _Float16* mn = L.stride ? nullptr : (L.min + r0 * L.G);
+        const std::uint8_t* hp = L.kmin ? (L.kmin + r0 * (K / 256) * 16) : nullptr;
+        (void)hp;
+        float* yy = j.y + std::size_t(m0) * L.N + r0;
+        const std::size_t ystr = L.N;
+        const float* xms_p = xms.data() + std::size_t(m0) * G;
+        const std::int8_t* xqp_p = xqp.data() + std::size_t(m0) * K;
+        const std::int32_t* xg_p = xg.data() + std::size_t(m0) * G;
+        (void)xg_p;
+        const float* xs_p = xs.data() + std::size_t(m0) * G;
+        if (L.min) {
+            switch (mc) {
+                case 1: caudal::gemv_int4_affine_M<1>(s, pk, sc, mn, xms_p, xqp_p, xs_p, yy, ystr); return;
+                case 2: caudal::gemv_int4_affine_M<2>(s, pk, sc, mn, xms_p, xqp_p, xs_p, yy, ystr); return;
+                case 3: caudal::gemv_int4_affine_M<3>(s, pk, sc, mn, xms_p, xqp_p, xs_p, yy, ystr); return;
+                case 4: caudal::gemv_int4_affine_M<4>(s, pk, sc, mn, xms_p, xqp_p, xs_p, yy, ystr); return;
+                case 5: caudal::gemv_int4_affine_M<5>(s, pk, sc, mn, xms_p, xqp_p, xs_p, yy, ystr); return;
+                case 6: caudal::gemv_int4_affine_M<6>(s, pk, sc, mn, xms_p, xqp_p, xs_p, yy, ystr); return;
+                case 7: caudal::gemv_int4_affine_M<7>(s, pk, sc, mn, xms_p, xqp_p, xs_p, yy, ystr); return;
+                default: caudal::gemv_int4_affine_M<8>(s, pk, sc, mn, xms_p, xqp_p, xs_p, yy, ystr); return;
+            }
+        }
+#if defined(__AVX2__)
+        if (L.kmin) {
+            switch (mc) {
+                case 1: caudal::gemv_int4_kmin_M<1>(s, pk, hp, xg_p, xqp_p, xs_p, yy, ystr); return;
+                case 2: caudal::gemv_int4_kmin_M<2>(s, pk, hp, xg_p, xqp_p, xs_p, yy, ystr); return;
+                case 3: caudal::gemv_int4_kmin_M<3>(s, pk, hp, xg_p, xqp_p, xs_p, yy, ystr); return;
+                case 4: caudal::gemv_int4_kmin_M<4>(s, pk, hp, xg_p, xqp_p, xs_p, yy, ystr); return;
+                case 5: caudal::gemv_int4_kmin_M<5>(s, pk, hp, xg_p, xqp_p, xs_p, yy, ystr); return;
+                case 6: caudal::gemv_int4_kmin_M<6>(s, pk, hp, xg_p, xqp_p, xs_p, yy, ystr); return;
+                case 7: caudal::gemv_int4_kmin_M<7>(s, pk, hp, xg_p, xqp_p, xs_p, yy, ystr); return;
+                default: caudal::gemv_int4_kmin_M<8>(s, pk, hp, xg_p, xqp_p, xs_p, yy, ystr); return;
+            }
+        }
+        switch (mc) {
+            case 1: caudal::gemv_int4_g32_M<1>(s, pk, sc, xg_p, xqp_p, xs_p, yy, ystr); return;
+            case 2: caudal::gemv_int4_g32_M<2>(s, pk, sc, xg_p, xqp_p, xs_p, yy, ystr); return;
+            case 3: caudal::gemv_int4_g32_M<3>(s, pk, sc, xg_p, xqp_p, xs_p, yy, ystr); return;
+            case 4: caudal::gemv_int4_g32_M<4>(s, pk, sc, xg_p, xqp_p, xs_p, yy, ystr); return;
+            case 5: caudal::gemv_int4_g32_M<5>(s, pk, sc, xg_p, xqp_p, xs_p, yy, ystr); return;
+            case 6: caudal::gemv_int4_g32_M<6>(s, pk, sc, xg_p, xqp_p, xs_p, yy, ystr); return;
+            case 7: caudal::gemv_int4_g32_M<7>(s, pk, sc, xg_p, xqp_p, xs_p, yy, ystr); return;
+            default: caudal::gemv_int4_g32_M<8>(s, pk, sc, xg_p, xqp_p, xs_p, yy, ystr); return;
+        }
+#else
+        std::fprintf(stderr, "Error: solo la cuantizacion afin es soportada en SSE4.2\n");
+        std::abort();
+#endif
+    };
+
     const unsigned T = pool.size();
     pool.run([&](unsigned tid) {
         const std::size_t a = std::size_t(tid) * total / T;
@@ -735,60 +796,18 @@ void gemv_group_M(Pool& pool, const std::vector<Job>& jobs, unsigned M,
             const std::size_t n0 = (a > lo ? a : lo) - lo;
             const std::size_t n1 = (b < hi ? b : hi) - lo;
             if (n1 > n0) {
-                caudal::Shape s; s.N = n1 - n0; s.K = K; s.group = grp;
-                s.stride = j.L->stride;
-                const std::uint8_t* pk = j.L->packed + n0 * (j.L->stride ? j.L->stride : j.L->row_bytes);
-                // OJO: al partir filas hay que avanzar TAMBIEN el puntero de
-                // escalas por n0; el kernel solo suma el indice local.
-                const _Float16* sc = j.L->stride ? nullptr
-                                                 : (j.L->scale + n0 * j.L->G);
-                float* yy = j.y;   // M*N, fila m en yy + m*N
-                if (j.L->min) {
-                    const _Float16* mn = j.L->min + n0 * j.L->G;
-                    switch (M) {
-                        case 1: caudal::gemv_int4_affine_M<1>(s, pk, sc, mn, xms.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        case 2: caudal::gemv_int4_affine_M<2>(s, pk, sc, mn, xms.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        case 3: caudal::gemv_int4_affine_M<3>(s, pk, sc, mn, xms.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        case 4: caudal::gemv_int4_affine_M<4>(s, pk, sc, mn, xms.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        case 5: caudal::gemv_int4_affine_M<5>(s, pk, sc, mn, xms.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        case 6: caudal::gemv_int4_affine_M<6>(s, pk, sc, mn, xms.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        case 7: caudal::gemv_int4_affine_M<7>(s, pk, sc, mn, xms.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        default: caudal::gemv_int4_affine_M<8>(s, pk, sc, mn, xms.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                    }
-                    off = hi;   // no saltear el offset del siguiente job
-                    continue;
-#if defined(__AVX2__)
-                } else if (j.L->kmin) {
-                    const std::uint8_t* hp = j.L->kmin + n0 * (K / 256) * 16;
-                    switch (M) {
-                        case 1: caudal::gemv_int4_kmin_M<1>(s, pk, hp, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        case 2: caudal::gemv_int4_kmin_M<2>(s, pk, hp, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        case 3: caudal::gemv_int4_kmin_M<3>(s, pk, hp, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        case 4: caudal::gemv_int4_kmin_M<4>(s, pk, hp, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        case 5: caudal::gemv_int4_kmin_M<5>(s, pk, hp, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        case 6: caudal::gemv_int4_kmin_M<6>(s, pk, hp, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        case 7: caudal::gemv_int4_kmin_M<7>(s, pk, hp, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                        default: caudal::gemv_int4_kmin_M<8>(s, pk, hp, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                    }
-                    off = hi;   // idem: el proximo job arranca en hi
-                    continue;
-                }
-                switch (M) {
-                    case 1: caudal::gemv_int4_g32_M<1>(s, pk, sc, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                    case 2: caudal::gemv_int4_g32_M<2>(s, pk, sc, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                    case 3: caudal::gemv_int4_g32_M<3>(s, pk, sc, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                    case 4: caudal::gemv_int4_g32_M<4>(s, pk, sc, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                    case 5: caudal::gemv_int4_g32_M<5>(s, pk, sc, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                    case 6: caudal::gemv_int4_g32_M<6>(s, pk, sc, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                    case 7: caudal::gemv_int4_g32_M<7>(s, pk, sc, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                    default: caudal::gemv_int4_g32_M<8>(s, pk, sc, xg.data(), xqp.data(), xs.data(), yy + n0, j.L->N); break;
-                }
-#else
+                if (M <= 8) {
+                    run_rows(j, n0, n1, 0, M);
                 } else {
-                    std::fprintf(stderr, "Error: solo la cuantizacion afin es soportada en SSE4.2\n");
-                    std::abort();
+                    // M>8 (prefill): dos tandas de kernels (8 + M-8) sobre
+                    // tiles de 64 filas para reusar los pesos en L2.
+                    constexpr std::size_t kRowTile = 64;
+                    for (std::size_t r = n0; r < n1; r += kRowTile) {
+                        const std::size_t r1 = std::min(n1, r + kRowTile);
+                        run_rows(j, r, r1, 0, 8);
+                        run_rows(j, r, r1, 8, M - 8);
+                    }
                 }
-#endif
             }
             off = hi;
         }
@@ -937,7 +956,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (ctx < 1) { std::printf("--ctx tiene que ser >= 1\n"); return 1; }
-    g_prefill_batch = std::min(g_prefill_batch, unsigned(kMaxM));
+    g_prefill_batch = std::min(g_prefill_batch, unsigned(kMaxPrefill));
     spec = std::max(0, std::min(spec, int(kMaxM)));
     g_spec_min = std::max(2, std::min(g_spec_min, 16));
     g_spec_max = std::max(g_spec_min, std::min(g_spec_max, 16));
@@ -978,7 +997,15 @@ int main(int argc, char** argv) {
     }
     c.w_file.open_ro(w_path);
     c.s_file.open_ro(s_path);
-    c.e_file.open_ro(A + "/embed.bf16");
+    // Lookup de embeddings: preferir int8 por fila (embed.i8 + embed.s8) si
+    // existe; si no, caer a embed.bf16 (artefactos legados).
+    if (std::ifstream(A + "/embed.i8").good() && std::ifstream(A + "/embed.s8").good()) {
+        c.e8_file.open_ro(A + "/embed.i8");
+        c.s8_file.open_ro(A + "/embed.s8");
+        c.embed_i8 = true;
+    } else {
+        c.e_file.open_ro(A + "/embed.bf16");
+    }
     c.auxbin = slurp(A + "/aux.bin");
 
     // Decisión de residencia: si el artefacto cabe en la RAM disponible con
@@ -1110,7 +1137,7 @@ int main(int argc, char** argv) {
     }
     if (g_stop_layer > 0 && ngen < 1) ngen = 1;
 
-    const unsigned MB = kMaxM;
+    const unsigned MB = kMaxPrefill;
     std::vector<float> x(MB * cfg.H), h(MB * cfg.H), tmp(MB * cfg.H);
     std::vector<float> q(MB * cfg.NH * cfg.DH), kt(MB * cfg.NKV * cfg.DH), vt(MB * cfg.NKV * cfg.DH);
     // att por (token, cabeza): permite paralelizar la atención sin carreras.
@@ -1194,10 +1221,21 @@ int main(int argc, char** argv) {
                    const std::vector<std::size_t>& pos,
                    bool last_logits_only = false) {
         const unsigned m = unsigned(toks.size());
-        const std::uint16_t* e = reinterpret_cast<const std::uint16_t*>(c.e_file.ptr);
-        for (unsigned i = 0; i < m; ++i)
-            for (std::size_t j = 0; j < cfg.H; ++j)
-                x[i * cfg.H + j] = bf16_to_f32(e[std::size_t(toks[i]) * cfg.H + j]);
+        if (c.embed_i8) {
+            const std::int8_t* e8 = reinterpret_cast<const std::int8_t*>(c.e8_file.ptr);
+            const float* s8 = reinterpret_cast<const float*>(c.s8_file.ptr);
+            for (unsigned i = 0; i < m; ++i) {
+                const std::size_t t = std::size_t(toks[i]);
+                const float sc = s8[t];
+                for (std::size_t j = 0; j < cfg.H; ++j)
+                    x[i * cfg.H + j] = float(e8[t * cfg.H + j]) * sc;
+            }
+        } else {
+            const std::uint16_t* e = reinterpret_cast<const std::uint16_t*>(c.e_file.ptr);
+            for (unsigned i = 0; i < m; ++i)
+                for (std::size_t j = 0; j < cfg.H; ++j)
+                    x[i * cfg.H + j] = bf16_to_f32(e[std::size_t(toks[i]) * cfg.H + j]);
+        }
 
         if (g_dump && g_stepn == 0)
             std::printf("DUMP m=%u tok0=%d pos0=%zu  x[0..3]=%.6f %.6f %.6f %.6f\n",
@@ -1494,7 +1532,7 @@ int main(int argc, char** argv) {
     // su propia posición pos[i], aunque el KV del bloque ya esté escrito.
     auto prefill_range = [&](unsigned s, const std::vector<int>& toks,
                              std::size_t begin, std::size_t end) {
-        const unsigned B = std::max(1u, std::min(g_prefill_batch, unsigned(kMaxM)));
+        const unsigned B = std::max(1u, std::min(g_prefill_batch, unsigned(kMaxPrefill)));
         for (std::size_t i = begin; i < end; i += B) {
             const std::size_t n = std::min<std::size_t>(B, end - i);
             std::vector<unsigned> sq(n, s);
@@ -1511,7 +1549,36 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         std::vector<int> cached_tokens;
         std::size_t kv_written = 0;   // posiciones del anillo con KV válido
-        const std::uint64_t kv_sig = kv_model_sig(A, c.w_file.size, c.s_file.size, c.e_file.size, cfg);
+        const std::size_t embed_bytes = c.embed_i8
+            ? (c.e8_file.size + c.s8_file.size) : c.e_file.size;
+        const std::uint64_t kv_sig = kv_model_sig(A, c.w_file.size, c.s_file.size, embed_bytes, cfg);
+        // --- protocolo de borrador/verificación (BEGIN/NEXT/DRAFT/VERIFY/COMMIT/SYNC)
+        std::size_t proto_cur_pos = 0;
+        int proto_last_tok = -1;
+        bool proto_ready = false, proto_have_logits = false;
+        std::size_t draft_initial = 0;
+        std::vector<int> last_draft;
+        std::vector<float> saved_logits;
+        auto proto_parse_ids = [](const std::string& s) {
+            std::vector<int> v;
+            std::stringstream pss(s);
+            std::string t;
+            while (std::getline(pss, t, ',')) if (!t.empty()) v.push_back(std::atoi(t.c_str()));
+            return v;
+        };
+        auto proto_argmax = [&](const float* lg) {
+            std::size_t best = 0;
+            for (std::size_t j = 1; j < cfg.V; ++j) if (lg[j] > lg[best]) best = j;
+            return int(best);
+        };
+        auto proto_ensure_logits = [&]() {
+            if (proto_ready && !proto_have_logits) {
+                (void)step({0u}, {proto_last_tok}, {proto_cur_pos});
+                if (cached_tokens.size() <= proto_cur_pos) cached_tokens.resize(proto_cur_pos + 1);
+                cached_tokens[proto_cur_pos] = proto_last_tok;
+                proto_have_logits = true;
+            }
+        };
         std::string line;
         for (;;) {
             pool.pause(); // Pone los workers a dormir mientras espera comando (0% CPU, ventilador silencioso)
@@ -1527,6 +1594,9 @@ int main(int argc, char** argv) {
                 kv_written = 0;
                 pos_base = 0;
                 recent_tokens.clear();
+                proto_cur_pos = 0; proto_last_tok = -1;
+                proto_ready = false; proto_have_logits = false;
+                last_draft.clear(); saved_logits.clear();
                 std::printf("RESET_OK\n");
                 std::fflush(stdout);
                 continue;
@@ -1663,6 +1733,133 @@ int main(int argc, char** argv) {
             if (cmd == "STATS") {
                 std::printf("STATS %zu %zu %zu\n", g_spec_rounds, g_spec_prop, g_spec_acc);
                 std::fflush(stdout);
+                continue;
+            }
+            if (cmd == "BEGIN") {
+                std::string ids_str;
+                ss >> ids_str;
+                std::vector<int> ptokens = proto_parse_ids(ids_str);
+                if (ptokens.empty() || ptokens.size() > std::size_t(ctx)) {
+                    std::printf("BEGIN_ERR\n"); std::fflush(stdout); continue;
+                }
+                std::size_t common = 0;
+                const std::size_t limit = std::min(cached_tokens.size(), ptokens.size() - 1);
+                while (common < limit && cached_tokens[common] == ptokens[common]) ++common;
+                prefill_range(0, ptokens, common, ptokens.size() - 1);
+                cached_tokens.resize(ptokens.size() - 1);
+                for (std::size_t i = common; i + 1 < ptokens.size(); ++i)
+                    cached_tokens[i] = ptokens[i];
+                proto_last_tok = ptokens.back();
+                proto_cur_pos = ptokens.size() - 1;
+                (void)step({0u}, {proto_last_tok}, {proto_cur_pos});
+                cached_tokens.push_back(proto_last_tok);
+                kv_written = cached_tokens.size();
+                proto_ready = true; proto_have_logits = true;
+                std::printf("BEGIN_OK\n"); std::fflush(stdout);
+                continue;
+            }
+            if (cmd == "NEXT") {
+                if (!proto_ready) { std::printf("NEXT_ERR\n"); std::fflush(stdout); continue; }
+                proto_ensure_logits();
+                std::printf("NEXT %d\n", proto_argmax(logits.data()));
+                std::fflush(stdout);
+                continue;
+            }
+            if (cmd == "VERIFY") {
+                std::string ids_str;
+                ss >> ids_str;
+                std::vector<int> prop = proto_parse_ids(ids_str);
+                if (!proto_ready || prop.empty() || prop.size() > kMaxM) {
+                    std::printf("ACCEPT 0\n"); std::fflush(stdout); continue;
+                }
+                proto_ensure_logits();
+                const int y = proto_argmax(logits.data());
+                unsigned a = 0;
+                if (prop[0] == y) {
+                    std::vector<unsigned> sq(prop.size(), 0u);
+                    std::vector<std::size_t> ps(prop.size());
+                    for (std::size_t j = 0; j < prop.size(); ++j) ps[j] = proto_cur_pos + 1 + j;
+                    (void)step(sq, prop, ps);
+                    a = 1;
+                    for (std::size_t j = 1; j < prop.size(); ++j) {
+                        if (proto_argmax(logits.data() + (j - 1) * cfg.V) == prop[j]) ++a;
+                        else break;
+                    }
+                    std::memcpy(logits.data(),
+                                logits.data() + std::size_t(a - 1) * cfg.V,
+                                cfg.V * sizeof(float));
+                    for (unsigned j = 0; j < a; ++j) cached_tokens.push_back(prop[j]);
+                    cached_tokens.resize(proto_cur_pos + 1 + a);
+                    proto_cur_pos += a;
+                    proto_last_tok = prop[a - 1];
+                    proto_have_logits = true;
+                    kv_written = cached_tokens.size();
+                }
+                std::printf("ACCEPT %u\n", a); std::fflush(stdout);
+                continue;
+            }
+            if (cmd == "COMMIT") {
+                int tok = -1;
+                ss >> tok;
+                if (!proto_ready || proto_cur_pos + 1 >= std::size_t(ctx)) {
+                    std::printf("COMMIT_ERR\n"); std::fflush(stdout); continue;
+                }
+                (void)step({0u}, {tok}, {proto_cur_pos + 1});
+                ++proto_cur_pos;
+                proto_last_tok = tok;
+                cached_tokens.push_back(tok);
+                proto_have_logits = true;
+                kv_written = cached_tokens.size();
+                std::printf("COMMIT_OK\n"); std::fflush(stdout);
+                continue;
+            }
+            if (cmd == "DRAFT") {
+                unsigned k = 0;
+                ss >> k;
+                if (!proto_ready || k == 0 || k > kMaxM) {
+                    std::printf("DRAFT\n"); std::fflush(stdout); continue;
+                }
+                proto_ensure_logits();
+                draft_initial = proto_cur_pos;
+                last_draft.clear();
+                saved_logits.resize(std::size_t(k) * cfg.V);
+                for (unsigned i = 0; i < k && proto_cur_pos + 1 < std::size_t(ctx); ++i) {
+                    const int y = proto_argmax(logits.data());
+                    last_draft.push_back(y);
+                    (void)step({0u}, {y}, {proto_cur_pos + 1});
+                    ++proto_cur_pos;
+                    proto_have_logits = true;
+                    cached_tokens.push_back(y);
+                    std::memcpy(saved_logits.data() + std::size_t(i) * cfg.V,
+                                logits.data(), cfg.V * sizeof(float));
+                }
+                std::printf("DRAFT ");
+                for (std::size_t i = 0; i < last_draft.size(); ++i)
+                    std::printf("%s%d", i ? "," : "", last_draft[i]);
+                std::printf("\n"); std::fflush(stdout);
+                continue;
+            }
+            if (cmd == "SYNC") {
+                unsigned a = 0;
+                ss >> a;
+                if (!proto_ready || a > last_draft.size()) {
+                    std::printf("SYNC_ERR\n"); std::fflush(stdout); continue;
+                }
+                if (a == 0) {
+                    cached_tokens.resize(draft_initial + 1);
+                    proto_cur_pos = draft_initial;
+                    proto_have_logits = false;
+                } else {
+                    cached_tokens.resize(draft_initial + 1 + a);
+                    proto_cur_pos = draft_initial + a;
+                    proto_last_tok = last_draft[a - 1];
+                    std::memcpy(logits.data(),
+                                saved_logits.data() + std::size_t(a - 1) * cfg.V,
+                                cfg.V * sizeof(float));
+                    proto_have_logits = true;
+                }
+                kv_written = cached_tokens.size();
+                std::printf("SYNC_OK\n"); std::fflush(stdout);
                 continue;
             }
             if (cmd == "PROMPT") {

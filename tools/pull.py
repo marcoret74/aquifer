@@ -30,7 +30,7 @@ REGISTRY = {
         "size_mb": 295,
         "artifact": "qwen05_affine",
         "desc": "Ultra-rápido (~52 tok/s), 37 MB RAM",
-        "files": ["weights.bin", "scales.bin", "embed.bf16", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json", "diamond.bin"]
+        "files": ["weights.bin", "scales.bin", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json", "diamond.bin"]
     },
     "qwen": {
         "name": "Qwen 2.5-1.5B Instruct",
@@ -38,7 +38,7 @@ REGISTRY = {
         "size_mb": 980,
         "artifact": "qwen15_affine",
         "desc": "Balance óptimo inteligencia/velocidad, 50 MB RAM",
-        "files": ["weights.bin", "scales.bin", "embed.bf16", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json"]
+        "files": ["weights.bin", "scales.bin", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json"]
     },
     "qwen3": {
         "name": "Qwen 2.5-3B Instruct",
@@ -46,7 +46,7 @@ REGISTRY = {
         "size_mb": 1940,
         "artifact": "qwen3b_affine",
         "desc": "Elocuencia profunda y razonamiento, 75 MB RAM",
-        "files": ["weights.bin", "scales.bin", "embed.bf16", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json", "diamond.bin"]
+        "files": ["weights.bin", "scales.bin", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json", "diamond.bin"]
     },
     "coder": {
         "name": "Qwen 2.5-Coder-1.5B",
@@ -54,7 +54,7 @@ REGISTRY = {
         "size_mb": 980,
         "artifact": "coder15_affine",
         "desc": "Especialista en código C++, Python, algoritmos",
-        "files": ["weights.bin", "scales.bin", "embed.bf16", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json"]
+        "files": ["weights.bin", "scales.bin", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json"]
     },
     "r1": {
         "name": "DeepSeek-R1-Distill-1.5B",
@@ -62,7 +62,7 @@ REGISTRY = {
         "size_mb": 1050,
         "artifact": "r1_affine",
         "desc": "Razonamiento con bloques <think>",
-        "files": ["weights.bin", "scales.bin", "embed.bf16", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json"]
+        "files": ["weights.bin", "scales.bin", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json"]
     },
     "smol2": {
         "name": "SmolLM2-1.7B Instruct",
@@ -70,7 +70,7 @@ REGISTRY = {
         "size_mb": 1080,
         "artifact": "smol2_affine",
         "desc": "Hugging Face dataset ultra-curado",
-        "files": ["weights.bin", "scales.bin", "embed.bf16", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json"]
+        "files": ["weights.bin", "scales.bin", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json"]
     },
     "tiny": {
         "name": "TinyLlama-1.1B Chat",
@@ -78,12 +78,12 @@ REGISTRY = {
         "size_mb": 670,
         "artifact": "tiny_affine",
         "desc": "Arquitectura compacta Llama 2",
-        "files": ["weights.bin", "scales.bin", "embed.bf16", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json"]
+        "files": ["weights.bin", "scales.bin", "aux.bin", "index.txt", "model.txt", "manifest.json", "tokenizer.json"]
     }
 }
 
 
-def download_file_with_progress(url, dest_path, desc=""):
+def download_file_with_progress(url, dest_path, desc="", quiet=False):
     os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
     temp_path = dest_path + ".tmp"
     
@@ -127,7 +127,8 @@ def download_file_with_progress(url, dest_path, desc=""):
         os.replace(temp_path, dest_path)
         return True
     except Exception as e:
-        sys.stdout.write(f"\n  {YELLOW}Aviso: No se pudo descargar {desc}: {e}{RESET}\n")
+        if not quiet:
+            sys.stdout.write(f"\n  {YELLOW}Aviso: No se pudo descargar {desc}: {e}{RESET}\n")
         if os.path.exists(temp_path):
             os.remove(temp_path)
         return False
@@ -155,20 +156,49 @@ def pull_model(model_key, target_dir=None, hub_base=DEFAULT_HUB):
     # URL base del modelo en el Hub
     base_url = f"{hub_base}/{info['artifact']}"
     
-    success_count = 0
-    for filename in info["files"]:
+    def ensure_file(filename, quiet=False):
         file_url = f"{base_url}/{filename}"
         dest_file = os.path.join(target_dir, filename)
-        
         if os.path.exists(dest_file) and os.path.getsize(dest_file) > 0:
             print(f"  {GREEN}✓{RESET} {filename:<16} (ya existe en disco)")
+            return True
+        return download_file_with_progress(file_url, dest_file, desc=filename, quiet=quiet)
+
+    success_count = 0
+    for filename in info["files"]:
+        if ensure_file(filename):
             success_count += 1
-            continue
-            
-        ok = download_file_with_progress(file_url, dest_file, desc=filename)
-        if ok:
+
+    # Embeddings: formato nuevo int8 (embed.i8 + embed.s8); si el Hub todavía
+    # sirve el formato legado, caer a embed.bf16 (el motor soporta ambos).
+    p_i8 = os.path.join(target_dir, "embed.i8")
+    p_s8 = os.path.join(target_dir, "embed.s8")
+    p_bf = os.path.join(target_dir, "embed.bf16")
+    have_i8 = (os.path.exists(p_i8) and os.path.getsize(p_i8) > 0 and
+               os.path.exists(p_s8) and os.path.getsize(p_s8) > 0)
+    have_bf = os.path.exists(p_bf) and os.path.getsize(p_bf) > 0
+    if not have_i8 and not have_bf:
+        # Hub nuevo (i8); si todavía no está publicado, probar silencioso y caer
+        # al formato legado embed.bf16.
+        ok_i8 = ensure_file("embed.i8", quiet=True)
+        ok_s8 = ensure_file("embed.s8", quiet=True) if ok_i8 else False
+        have_i8 = ok_i8 and ok_s8
+        if not have_i8:
+            for tmp in ("embed.i8", "embed.s8"):
+                fp = os.path.join(target_dir, tmp)
+                if os.path.exists(fp) and os.path.getsize(fp) > 0:
+                    os.remove(fp)
+    if have_i8:
+        if not os.path.exists(p_i8):
+            ensure_file("embed.i8")
+        if not os.path.exists(p_s8):
+            ensure_file("embed.s8")
+        print(f"  {GREEN}✓{RESET} {'embed.i8+s8':<16} (embedding int8)")
+        success_count += 2
+    else:
+        if ensure_file("embed.bf16"):
             success_count += 1
-            
+
     if success_count > 0:
         print(f"\n{GREEN}{BOLD}✓ Modelo '{model_key}' listo para ejecución en Aquifer.{RESET}")
         print(f"Ejecuta: {BOLD}python3 tools/chat.py --model {model_key}{RESET}\n")

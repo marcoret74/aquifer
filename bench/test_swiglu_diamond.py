@@ -60,6 +60,12 @@ def load_matrix_affine(model_dir, tensor_name):
     return W
 
 def load_real_embeddings(model_dir):
+    p_i8 = os.path.join(model_dir, "embed.i8")
+    p_s8 = os.path.join(model_dir, "embed.s8")
+    if os.path.exists(p_i8) and os.path.exists(p_s8):
+        q = np.fromfile(p_i8, dtype=np.int8).astype(np.float32)
+        s = np.fromfile(p_s8, dtype=np.float32)
+        return (q.reshape(-1, 896) * s[:, None])
     embed_path = os.path.join(model_dir, "embed.bf16")
     with open(embed_path, "rb") as f:
         raw = f.read()

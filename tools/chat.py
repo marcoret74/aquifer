@@ -559,31 +559,59 @@ def start_engine(mcfg, args, repo_dir, default_bin, resolve_artifact, restore=Fa
     tok = Tokenizer(tok_path)
 
     gen_n = args.n if args.n is not None else mcfg["n"]
-    cmd = [
-        bin_path,
-        artifact_path,
-        "--interactive",
-        "--threads", str(args.threads),
-        "--n", str(gen_n),
-        "--ctx", str(args.ctx),
-        "--eos", mcfg["eos"],
-        "--prefill-batch", str(args.prefill_batch),
-        "--mem-policy", args.mem_policy,
-        "--kv-dtype", args.kv_dtype,
-        "--spec", str(args.spec),
-        "--spec-min", str(args.spec_min),
-        "--spec-max", str(args.spec_max),
-        "--temperature", str(args.temperature),
-        "--top-k", str(args.top_k),
-        "--top-p", str(args.top_p),
-        "--seed", str(args.seed),
-        "--repeat-penalty", str(args.repeat_penalty),
-        "--repeat-last-n", str(args.repeat_last_n)
-    ]
-    if args.diamond is not None:
-        print(f"{YELLOW}[Experimental] El modo Diamante actual selecciona neuronas "
-              f"dispersas sin reordenar filas: midió más lento que denso.{RESET}")
-        cmd.extend(["--diamond", str(args.diamond)])
+    if getattr(args, "draft", None):
+        draft_arg = args.draft
+        draft_path = None
+        for _m in MODELS_CATALOG:
+            if _m["key"] == draft_arg:
+                draft_path = resolve_artifact(_m["artifact"])
+                break
+        if draft_path is None:
+            draft_path = draft_arg
+        if not os.path.exists(draft_path):
+            print(f"Error: artefacto draft no encontrado: {draft_path}")
+            return None, None, ""
+        proxy_path = os.path.join(repo_dir, "tools", "draft_proxy.py")
+        cmd = [
+            sys.executable, proxy_path, artifact_path,
+            "--draft", draft_path,
+            "--bin", bin_path,
+            "--ctx", str(args.ctx),
+            "--threads", str(args.threads),
+            "--eos", mcfg["eos"],
+            "--mem-policy", args.mem_policy,
+            "--prefill-batch", str(args.prefill_batch),
+            "--n", str(gen_n),
+            "--k", str(args.draft_k),
+        ]
+        print(f"{BOLD}[Draft] Decoding especulativo activo: draft={draft_path} k={args.draft_k} "
+              f"(greedy, salida idéntica al target){RESET}")
+    else:
+        cmd = [
+            bin_path,
+            artifact_path,
+            "--interactive",
+            "--threads", str(args.threads),
+            "--n", str(gen_n),
+            "--ctx", str(args.ctx),
+            "--eos", mcfg["eos"],
+            "--prefill-batch", str(args.prefill_batch),
+            "--mem-policy", args.mem_policy,
+            "--kv-dtype", args.kv_dtype,
+            "--spec", str(args.spec),
+            "--spec-min", str(args.spec_min),
+            "--spec-max", str(args.spec_max),
+            "--temperature", str(args.temperature),
+            "--top-k", str(args.top_k),
+            "--top-p", str(args.top_p),
+            "--seed", str(args.seed),
+            "--repeat-penalty", str(args.repeat_penalty),
+            "--repeat-last-n", str(args.repeat_last_n)
+        ]
+        if args.diamond is not None:
+            print(f"{YELLOW}[Experimental] El modo Diamante actual selecciona neuronas "
+                  f"dispersas sin reordenar filas: midió más lento que denso.{RESET}")
+            cmd.extend(["--diamond", str(args.diamond)])
 
     proc = subprocess.Popen(
         cmd,
@@ -651,12 +679,15 @@ def main():
         caudal_art = os.path.join("/home/marco/source/repos/caudal/build", model_name)
         if os.path.exists(caudal_art):
             return caudal_art
+        aq_art = os.path.join("/home/marco/aq-models", model_name)
+        if os.path.exists(aq_art):
+            return aq_art
         return local_art
 
     ap = argparse.ArgumentParser(description="Chat interactivo en Aquifer (artefacto afín 5.00 bpw, pesos paginados)")
     ap.add_argument("--list", "-l", action="store_true", help="Listar todos los modelos disponibles y salir")
-    ap.add_argument("--model", choices=["qwen", "qwen05", "qwen3", "coder", "r1", "tiny", "smol2"], default="qwen",
-                    help="Modelo: 'qwen' (1.5B), 'qwen05' (0.5B rápido), 'qwen3' (3B Instruct), 'coder' (1.5B Coder), 'r1' (R1 Distill), 'tiny' (1.1B), 'smol2' (1.7B)")
+    ap.add_argument("--model", choices=["qwen", "qwen05", "qwen3", "qwen7b", "coder", "r1", "tiny", "smol2"], default="qwen",
+                    help="Modelo: 'qwen' (1.5B), 'qwen05' (0.5B rápido), 'qwen3' (3B Instruct), 'qwen7b' (7B Instruct), 'coder' (1.5B Coder), 'r1' (R1 Distill), 'tiny' (1.1B), 'smol2' (1.7B)")
     ap.add_argument("--bin", default=default_bin, help="Ruta al binario generate_aquifer")
     ap.add_argument("--artifact", default=None, help="Ruta al artefacto cuantizado")
     ap.add_argument("--tokenizer", default=None, help="Ruta a tokenizer.json")
@@ -664,7 +695,7 @@ def main():
     ap.add_argument("--n", type=int, default=None, help="Tokens máximos generados por turno")
     ap.add_argument("--ctx", type=int, default=2048, help="Ventana de contexto (default: 2048)")
     ap.add_argument("--system", default=None, help="Prompt de sistema")
-    ap.add_argument("--prefill-batch", type=int, default=8, help="Tokens prellenados por pasada (1-8; default: 8)")
+    ap.add_argument("--prefill-batch", type=int, default=16, help="Tokens prellenados por pasada (1-16; default: 16)")
     ap.add_argument("--mem-policy", choices=["auto", "paged", "resident"], default="auto",
                     help="auto usa RAM libre como caché y pagina bajo presión; paged fuerza VmRSS mínimo; resident nunca desaloja")
     ap.add_argument("--kv-dtype", choices=["fp16", "fp32"], default="fp16",
@@ -675,6 +706,11 @@ def main():
                     help="Longitud mínima del n-grama para especular")
     ap.add_argument("--spec-max", type=int, default=8,
                     help="Longitud máxima del n-grama a buscar")
+    ap.add_argument("--draft", default=None, metavar="MODELO|RUTA",
+                    help="Decoding especulativo con modelo draft (ej: qwen05); "
+                         "greedy, salida idéntica al target. Requiere draft_proxy.py")
+    ap.add_argument("--draft-k", type=int, default=4,
+                    help="Tokens que propone el draft por ronda (1-8; default 4)")
     ap.add_argument("--temperature", type=float, default=0.0,
                     help="Temperatura de muestreo (0 = greedy, default)")
     ap.add_argument("--top-k", type=int, default=40,

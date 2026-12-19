@@ -365,6 +365,10 @@ def main():
                          'tok/s); inter = w.bin con filas [pesos][escalas] (18.0)')
     ap.add_argument('--group', type=int, default=64, choices=[16, 32, 64],
                     help='valores por escala (64 = 4.25 bits, 32 = 4.75 bits)')
+    ap.add_argument('--embed-format', default='i8', choices=['i8', 'bf16', 'both'],
+                    help='formato de la tabla de lookup embed_tokens: i8 (int8/fila + '
+                         'escalas fp32, ~mitad de tamano, calidad ~bf16), '
+                         'bf16 (crudo, legado) o both')
     args = ap.parse_args()
     global CLIP_GRID
     if args.clip_grid:
@@ -495,6 +499,7 @@ def main():
         'effective_bits': round(8.0 * wsize / total_params, 3),
         'quant_err_mean': round(float(np.mean(errs)), 6),
         'quant_err_max': round(float(np.max(errs)), 6),
+        'embed_format': args.embed_format,
         'layout': ('split: weights.bin + scales.bin' if splitted else
                    'interleaved: fila = [pesos K/2][escalas G*2]'),
         'tensors': index,
@@ -537,12 +542,45 @@ def main():
             lines.append(f'AUX {n} {a.size} {aux_off}')
             aux_off += a.size
 
-    # embed_tokens crudo en bf16 (lookup exacto, no cuantizado)
+    # Tabla de lookup de embed_tokens.
+    #   i8  : int8 simetrico por fila + escala float32 por fila (embed.i8/embed.s8).
+    #         Mitad de tamano que bf16 y calidad indistinguible (PPL <=0.1%);
+    #         el motor C++ usa i8 si existe y cae a embed.bf16 si no.
+    #   bf16: crudo original (legado).
+    #   both: escribe ambos (transicion).
     if 'model.embed_tokens.weight' in st.header:
         e = st.header['model.embed_tokens.weight']
-        with open(os.path.join(args.out, 'embed.bf16'), 'wb') as fe:
-            fe.write(st.raw_bytes('model.embed_tokens.weight'))
-        lines.append(f'EMBED model.embed_tokens.weight {e["shape"][0]} {e["shape"][1]}')
+        N_e, K_e = int(e['shape'][0]), int(e['shape'][1])
+        raw_e = st.raw_bytes('model.embed_tokens.weight')
+        dt_e = st.info('model.embed_tokens.weight')[0]
+        if args.embed_format in ('i8', 'both'):
+            isz = {'BF16': 2, 'F16': 2, 'F32': 4}.get(dt_e)
+            if isz is None:
+                raise SystemExit(f'dtype de embed no soportado para i8: {dt_e}')
+            step = max(1, (4 * 1024 * 1024) // max(1, K_e * isz))
+            with open(os.path.join(args.out, 'embed.i8'), 'wb') as fq, \
+                 open(os.path.join(args.out, 'embed.s8'), 'wb') as fs:
+                for r0 in range(0, N_e, step):
+                    r1 = min(N_e, r0 + step)
+                    off = r0 * K_e * isz
+                    cnt = (r1 - r0) * K_e
+                    if dt_e == 'BF16':
+                        u = np.frombuffer(raw_e, dtype=np.uint16, count=cnt, offset=off)
+                        x = (u.astype(np.uint32) << 16).view(np.float32).reshape(r1 - r0, K_e)
+                    elif dt_e == 'F16':
+                        x = np.frombuffer(raw_e, dtype=np.float16, count=cnt,
+                                           offset=off).astype(np.float32).reshape(r1 - r0, K_e)
+                    else:
+                        x = np.frombuffer(raw_e, dtype=np.float32, count=cnt,
+                                          offset=off).reshape(r1 - r0, K_e)
+                    s8 = np.maximum(np.abs(x).max(axis=1) / 127.0, 1e-12).astype(np.float32)
+                    q8 = np.clip(np.rint(x / s8[:, None]), -127, 127).astype(np.int8)
+                    fq.write(q8.tobytes())
+                    fs.write(s8.tobytes())
+        if args.embed_format in ('bf16', 'both'):
+            with open(os.path.join(args.out, 'embed.bf16'), 'wb') as fe:
+                fe.write(raw_e)
+        lines.append(f'EMBED model.embed_tokens.weight {N_e} {K_e}')
 
     # model.txt: hiperparametros en una linea, para que el C++ no parsee JSON
     if cfg:

@@ -229,7 +229,8 @@ static Mapa slurp_thp2(const std::string& a, const std::string& b, std::size_t& 
 
 struct Ctx {
     Mapa wbin;                          // pesos: mmap + THP (0 % THP = TLB)
-    std::vector<std::uint8_t> auxbin, embed;
+    std::vector<std::uint8_t> auxbin, embed, embed_i8, embed_s8;
+    bool embed_is_i8{false};
     std::size_t wbase{0};   // bytes de pesos; los offsets `so` del layout de dos
                             // arrays son relativos a scales.bin, no al buffer
                             // concatenado. Sin esto, las escalas se leian de
@@ -545,7 +546,13 @@ int main(int argc, char** argv) {
     }
 
     c.auxbin = slurp(A + "/aux.bin");
-    c.embed = slurp(A + "/embed.bf16");
+    if (std::ifstream(A + "/embed.i8").good() && std::ifstream(A + "/embed.s8").good()) {
+        c.embed_i8 = slurp(A + "/embed.i8");
+        c.embed_s8 = slurp(A + "/embed.s8");
+        c.embed_is_i8 = true;
+    } else {
+        c.embed = slurp(A + "/embed.bf16");
+    }
 
     {
         std::ifstream fi(A + "/index.txt");
@@ -642,10 +649,21 @@ int main(int argc, char** argv) {
                    const std::vector<int>& toks,
                    const std::vector<std::size_t>& pos) {
         const unsigned m = unsigned(toks.size());
-        const std::uint16_t* e = reinterpret_cast<const std::uint16_t*>(c.embed.data());
-        for (unsigned i = 0; i < m; ++i)
-            for (std::size_t j = 0; j < cfg.H; ++j)
-                x[i * cfg.H + j] = bf16_to_f32(e[std::size_t(toks[i]) * cfg.H + j]);
+        if (c.embed_is_i8) {
+            const std::int8_t* e8 = reinterpret_cast<const std::int8_t*>(c.embed_i8.data());
+            const float* s8 = reinterpret_cast<const float*>(c.embed_s8.data());
+            for (unsigned i = 0; i < m; ++i) {
+                const std::size_t t = std::size_t(toks[i]);
+                const float sc = s8[t];
+                for (std::size_t j = 0; j < cfg.H; ++j)
+                    x[i * cfg.H + j] = float(e8[t * cfg.H + j]) * sc;
+            }
+        } else {
+            const std::uint16_t* e = reinterpret_cast<const std::uint16_t*>(c.embed.data());
+            for (unsigned i = 0; i < m; ++i)
+                for (std::size_t j = 0; j < cfg.H; ++j)
+                    x[i * cfg.H + j] = bf16_to_f32(e[std::size_t(toks[i]) * cfg.H + j]);
+        }
 
         if (g_dump && g_stepn == 0)
             std::printf("DUMP m=%u tok0=%d pos0=%zu  x[0..3]=%.6f %.6f %.6f %.6f\n",

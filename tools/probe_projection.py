@@ -43,13 +43,24 @@ HIDDEN = 0
 
 def embed_matrix():
     V = HIDDEN
+    p_i8 = os.path.join(ART, 'embed.i8')
+    p_s8 = os.path.join(ART, 'embed.s8')
+    if os.path.exists(p_i8) and os.path.exists(p_s8):
+        raw = os.path.getsize(p_i8) // V
+        q = np.memmap(p_i8, dtype=np.int8, mode='r', shape=(raw, V))
+        s = np.memmap(p_s8, dtype=np.float32, mode='r', shape=(raw,))
+        return (q, s)
     raw = os.path.getsize(os.path.join(ART, 'embed.bf16')) // (2 * V)
     return np.memmap(os.path.join(ART, 'embed.bf16'), dtype=np.uint16,
                      mode='r', shape=(raw, V))
 
 
 def rows_of(emb, ids):
-    out = (np.asarray(emb[np.asarray(ids, dtype=np.int64)]).astype(np.uint32) << 16)
+    idx = np.asarray(ids, dtype=np.int64)
+    if isinstance(emb, tuple):
+        q, s = emb
+        return (q[idx].astype(np.float32) * s[idx][:, None]).astype(np.float64)
+    out = (np.asarray(emb[idx]).astype(np.uint32) << 16)
     return out.view(np.float32).astype(np.float64)
 
 

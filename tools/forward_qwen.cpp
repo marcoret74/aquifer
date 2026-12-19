@@ -44,7 +44,8 @@ struct Lin {
 
 struct Ctx {
     std::vector<std::uint8_t> wbin, sbin, auxbin;
-    std::vector<std::uint8_t> embed_bf16;
+    std::vector<std::uint8_t> embed_bf16, embed_i8, embed_s8;
+    bool embed_is_i8{false};
     std::size_t V{0}, H{0};
     std::map<std::string, Lin> lin;
     std::map<std::string, std::pair<const float*, std::size_t>> aux;
@@ -157,7 +158,13 @@ int main(int argc, char** argv) {
     c.wbin = slurp(A + "/weights.bin");
     c.sbin = slurp(A + "/scales.bin");
     c.auxbin = slurp(A + "/aux.bin");
-    c.embed_bf16 = slurp(A + "/embed.bf16");
+    if (std::ifstream(A + "/embed.i8").good() && std::ifstream(A + "/embed.s8").good()) {
+        c.embed_i8 = slurp(A + "/embed.i8");
+        c.embed_s8 = slurp(A + "/embed.s8");
+        c.embed_is_i8 = true;
+    } else {
+        c.embed_bf16 = slurp(A + "/embed.bf16");
+    }
 
     // --- index ---------------------------------------------------------------
     std::ifstream fi(A + "/index.txt");
@@ -219,10 +226,22 @@ int main(int argc, char** argv) {
     std::vector<float> gate(T * 4864), up(T * 4864), down(T * kH);
     std::vector<std::vector<float>> ours;
 
-    for (std::size_t t = 0; t < T; ++t) {
+    if (c.embed_is_i8) {
+        const std::int8_t* e8 = reinterpret_cast<const std::int8_t*>(c.embed_i8.data());
+        const float* s8 = reinterpret_cast<const float*>(c.embed_s8.data());
+        for (std::size_t t = 0; t < T; ++t) {
+            const std::size_t tok = std::size_t(ids[t]);
+            const float sc = s8[tok];
+            for (std::size_t i = 0; i < kH; ++i)
+                x[t * kH + i] = float(e8[tok * kH + i]) * sc;
+        }
+    } else {
         const std::uint16_t* e = reinterpret_cast<const std::uint16_t*>(c.embed_bf16.data());
-        for (std::size_t i = 0; i < kH; ++i)
-            x[t * kH + i] = bf16_to_f32(e[std::size_t(ids[t]) * kH + i]);
+        for (std::size_t t = 0; t < T; ++t) {
+            const std::size_t tok = std::size_t(ids[t]);
+            for (std::size_t i = 0; i < kH; ++i)
+                x[t * kH + i] = bf16_to_f32(e[tok * kH + i]);
+        }
     }
     ours.push_back(x);
 
